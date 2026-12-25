@@ -1,0 +1,114 @@
+#!/usr/bin/bash
+# 40-cachyos-akmods.install - kernel-install plugin (universal revision)
+# For CachyOS kernels only: (re)builds EVERY installed akmod (NVIDIA, ntsync,
+# v4l2loopback, ...) directly on the target kernel, extracts the modules into
+# /lib/modules/<kver>/extra, and signs them with the sbctl Secure Boot key.
+#
+# Numbered 40 so it runs BEFORE 50-dracut.install: the initramfs generated
+# in the same kernel-install transaction then already contains the freshly
+# built modules (no nouveau/nvidia double-load race on the next boot).
+#
+# Universal-safety rules baked in:
+#   1. Bails out cleanly when akmods tooling / the akmods user / any akmod
+#      SRPM is missing (fresh machines) instead of failing inside
+#      kernel-install.
+#   2. A failed build or extraction only WARNs - it never aborts the
+#      kernel-install transaction.
+#   3. Signs modules at ANY depth under extra/, not just extra/nvidia/.
+#   4. Handles .ko.zst compression too (newer akmods may ship it).
+#   5. Probes sbctl readiness via the key files, not "sbctl status" output.
+#
+# Known limitation: the RPM extraction below writes files outside the rpm
+# database (untracked). That is accepted here so the modules land on the
+# exact kernel version being installed.
+set -euo pipefail
+
+COMMAND="${1:-}"
+KVER="${2:-}"
+
+[[ -n "$KVER" ]] || exit 0
+# Stock Fedora kernels are left untouched (fallback entries must keep booting).
+case "$KVER" in
+    *cachyos*) ;;
+    *) exit 0 ;;
+esac
+
+if [[ "$COMMAND" == "remove" ]]; then
+    rm -rf "/lib/modules/${KVER}/extra"
+    exit 0
+fi
+
+[[ "$COMMAND" == "add" ]] || exit 0
+
+# Nothing to build when no akmod source RPMs are installed at all.
+shopt -s nullglob globstar
+srpms=( /usr/src/akmods/*-kmod.latest )
+if (( ${#srpms[@]} == 0 )); then
+    exit 0
+fi
+
+# Nothing to do when the akmods tooling or the akmods user is missing.
+command -v akmodsbuild >/dev/null 2>&1 || {
+    echo "[cachyos-akmods] WARNING: akmodsbuild not installed - skipping ${KVER}." >&2
+    exit 0
+}
+id akmods >/dev/null 2>&1 || {
+    echo "[cachyos-akmods] WARNING: no 'akmods' user - skipping ${KVER}." >&2
+    exit 0
+}
+# shellcheck disable=SC2015
+command -v rpm2cpio >/dev/null 2>&1 && command -v cpio >/dev/null 2>&1 || {
+    echo "[cachyos-akmods] WARNING: rpm2cpio/cpio missing - skipping ${KVER}." >&2
+    exit 0
+}
+
+SBCTL_KEY="/var/lib/sbctl/keys/db/db.key"
+SBCTL_PEM="/var/lib/sbctl/keys/db/db.pem"
+SIGN_FILE="/usr/src/kernels/${KVER}/scripts/sign-file"
+[[ -x "$SIGN_FILE" ]] || SIGN_FILE="/lib/modules/${KVER}/build/scripts/sign-file"
+
+TMP_BUILD="$(mktemp -d /tmp/cachyos-akmods.XXXXXX)"
+chown akmods:akmods "$TMP_BUILD"
+trap 'rm -rf "$TMP_BUILD"' EXIT
+
+for srpm in "${srpms[@]}"; do
+    NAME="$(basename "$srpm" .latest)"
+    rm -f "$TMP_BUILD"/*.rpm
+    echo "[cachyos-akmods] Building ${NAME} for ${KVER}..."
+    if runuser -u akmods -- akmodsbuild --quiet --kernels "$KVER" --outputdir "$TMP_BUILD" "$srpm"; then
+        for rpm_file in "$TMP_BUILD"/kmod-*.rpm; do
+            [[ "$rpm_file" == *debuginfo* || "$rpm_file" == *debugsource* ]] && continue
+            rpm2cpio "$rpm_file" | (cd / && cpio -idmu --quiet) \
+                || echo "[cachyos-akmods] WARNING: failed to extract ${rpm_file}" >&2
+        done
+    else
+        echo "[cachyos-akmods] WARNING: failed to build ${NAME} for ${KVER}" >&2
+    fi
+done
+
+mods=( "/lib/modules/${KVER}"/extra/**/*.ko.xz "/lib/modules/${KVER}"/extra/**/*.ko.zst )
+if (( ${#mods[@]} == 0 )); then
+    echo "[cachyos-akmods] no out-of-tree modules under extra/ for ${KVER}." >&2
+    depmod -a "$KVER"
+    exit 0
+fi
+
+if [[ ! -f "$SBCTL_KEY" || ! -f "$SBCTL_PEM" || ! -x "$SIGN_FILE" ]]; then
+    echo "[cachyos-akmods] WARNING: sbctl keys or kernel-devel missing - modules left UNSIGNED." >&2
+    depmod -a "$KVER"
+    exit 0
+fi
+
+echo "[cachyos-akmods] Signing out-of-tree modules for ${KVER}..."
+for mod in "${mods[@]}"; do
+    case "$mod" in
+        *.ko.xz)  decompress=(xz -d -f);      recompress=(xz -T0 -f);   raw_mod="${mod%.xz}"  ;;
+        *.ko.zst) decompress=(zstd -f -d -q); recompress=(zstd -f -q);  raw_mod="${mod%.zst}" ;;
+        *)        continue ;;
+    esac
+    "${decompress[@]}" "$mod"
+    "$SIGN_FILE" sha256 "$SBCTL_KEY" "$SBCTL_PEM" "$raw_mod" \
+        || echo "[cachyos-akmods] WARNING: failed to sign ${raw_mod}" >&2
+    "${recompress[@]}" "$raw_mod"
+done
+depmod -a "$KVER"

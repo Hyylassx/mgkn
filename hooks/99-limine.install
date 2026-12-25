@@ -1,0 +1,60 @@
+#!/usr/bin/bash
+# Copy the newest kernels (Fedora & CachyOS) to the ESP and update limine.conf
+set -euo pipefail
+case "${1:-}" in add|remove) ;; *) exit 0 ;; esac
+
+ESP="$(cat /etc/myfedorasetup/esp-path 2>/dev/null || echo /boot/efi)"
+CONF="$ESP/EFI/limine/limine.conf"
+DEST="$ESP/EFI/fedora-limine"
+CMDLINE="$(tr ' ' '\n' < /proc/cmdline | grep -vE '^(BOOT_IMAGE|initrd)=' | paste -sd ' ' -)"
+
+# versions with kernel + initramfs, newest first; skip the one being removed
+versions=()
+for k in $(printf '%s\n' /boot/vmlinuz-* | sort -rV); do
+    v="${k#/boot/vmlinuz-}"
+    [[ "$v" != *rescue* && -f "$k" && -f "/boot/initramfs-$v.img" ]] || continue
+    [[ "$1" == remove && "$v" == "${2:-}" ]] && continue
+    versions+=("$v")
+done
+(( ${#versions[@]} )) || exit 0
+
+# all CachyOS kernels + the newest Fedora kernel as a fallback
+keep=() stock=0
+for v in "${versions[@]}"; do
+    if [[ "$v" == *cachyos* ]]; then keep+=("$v")
+    elif (( ! stock )); then keep+=("$v"); stock=1
+    fi
+done
+
+mkdir -p "$DEST" "${CONF%/*}"
+if command -v sbctl >/dev/null 2>&1; then
+    for old in "$DEST"/vmlinuz-*; do
+        if [[ -f "$old" ]]; then sbctl remove-file "$old" >/dev/null 2>&1 || true; fi
+    done
+fi
+rm -f "$DEST"/vmlinuz-* "$DEST"/initramfs-*
+
+tmp="$(mktemp)"
+if [[ -f "$CONF" ]]; then
+    sed '/^# >>> MYFEDORASETUP_LIMINE_MANAGED >>>/,/^# <<< MYFEDORASETUP_LIMINE_MANAGED <<</d' "$CONF" > "$tmp"
+else
+    printf '%s\n' 'timeout: 3' 'interface_branding:' 'wallpaper:' 'term_background: 000000' 'backdrop: 000000' > "$tmp"
+fi
+
+{
+    cat "$tmp"
+    echo '# >>> MYFEDORASETUP_LIMINE_MANAGED >>>'
+    for v in "${keep[@]}"; do
+        install -m 0644 "/boot/vmlinuz-$v" "$DEST/vmlinuz-$v"
+        install -m 0644 "/boot/initramfs-$v.img" "$DEST/initramfs-$v.img"
+        printf '/Fedora Linux (%s)\nprotocol: linux\n' "$v"
+        printf 'kernel_path: boot():/EFI/fedora-limine/vmlinuz-%s\n' "$v"
+        printf 'module_path: boot():/EFI/fedora-limine/initramfs-%s.img\n' "$v"
+        printf 'cmdline: %s\n' "$CMDLINE"
+    done
+    if [[ -f "$ESP/EFI/Microsoft/Boot/bootmgfw.efi" ]] && ! grep -q '^/Windows' "$tmp"; then
+        printf '/Windows\nprotocol: efi\npath: boot():/EFI/Microsoft/Boot/bootmgfw.efi\n'
+    fi
+    echo '# <<< MYFEDORASETUP_LIMINE_MANAGED <<<'
+} > "$CONF"
+rm -f "$tmp"

@@ -1,0 +1,13 @@
+#!/usr/bin/bash
+# Sign kernels & bootloaders (Limine / rEFInd) after a kernel install
+set -euo pipefail
+[[ "${1:-}" == add ]] || exit 0
+command -v sbctl >/dev/null 2>&1 || exit 0
+[[ -f /var/lib/sbctl/keys/db/db.pem ]] || exit 0
+ESP="$(cat /etc/myfedorasetup/esp-path 2>/dev/null || echo /boot/efi)"
+
+shopt -s nullglob nocaseglob
+for f in /boot/vmlinuz-* "$ESP"/EFI/fedora-limine/vmlinuz-* \
+         "$ESP"/EFI/limine/*.efi "$ESP"/EFI/refind/*.efi "$ESP"/EFI/BOOT/BOOT*.efi; do
+    sbctl sign -s "$f" >/dev/null || echo "sbctl-sign: failed to sign $f" >&2
+done

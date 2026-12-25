@@ -1,0 +1,26 @@
+#!/usr/bin/bash
+# 89-copy-vmlinuz.install - keep /boot/vmlinuz- in sync for Limine/rEFInd.
+# (universal revision - renamed from 89-refind-vmlinuz.install to avoid
+#  confusion: this hook has nothing to do with rEFInd itself.)
+#
+# Universal-safety rules baked in:
+#   1. Skips cleanly when no kernel image is supplied (e.g. UKI layout,
+#      where $4 points at the UKI, not a plain vmlinuz) instead of failing.
+#   2. remove is a no-op when the file is already gone.
+set -euo pipefail
+
+case "${1:-}" in
+    add)
+        # $4 = KERNEL_IMAGE. Under a UKI layout this is not a plain vmlinuz;
+        # copying it to /boot/vmlinuz-$2 would be wrong, so skip.
+        [[ "${KERNEL_INSTALL_IMAGE_TYPE:-}" == "uki" ]] && exit 0
+        if [[ -z "${4:-}" || ! -f "$4" ]]; then
+            echo "89-copy-vmlinuz: no kernel image given - skipping." >&2
+            exit 0
+        fi
+        cp -f "$4" "/boot/vmlinuz-$2"
+        ;;
+    remove)
+        rm -f "/boot/vmlinuz-$2"
+        ;;
+esac
